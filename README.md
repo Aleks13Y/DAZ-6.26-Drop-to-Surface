@@ -1,4 +1,4 @@
-# DAZ-6.26-Drop-to-Surface
+# EN DAZ-6.26-Drop-to-Surface
 DAZ Studio object dropping script
 
 # Drop Selected Objects
@@ -57,7 +57,7 @@ Nearly vertical and degenerate projected triangles may be excluded from surface 
 
 The project focuses on fast geometry-based surface detection, multi-object placement, Instance compatibility, support detection inside enclosed furniture, and accurate vertical object dropping.
 
-RU # DAZ-6.26-Drop-to-Surface
+# RU DAZ-6.26-Drop-to-Surface
 Скрипт для DAZ Studio — автоматическое опускание предметов на поверхности.
 
 # Drop Selected Objects (Опустить выбранные объекты)
