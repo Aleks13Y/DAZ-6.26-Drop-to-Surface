@@ -1,7 +1,7 @@
 # DAZ-6.26-Drop-to-Surface
 DAZ Studio object placement script
 
-# Drop to Surface 3.9.8.7
+# Drop to Surface
 
 **Drop to Surface** — скрипт для DAZ Studio, предназначенный для автоматического вертикального размещения одного или нескольких выбранных объектов на ближайших подходящих поверхностях сцены.
 
@@ -48,9 +48,5 @@ DAZ Studio object placement script
 
 - DAZ Studio 6.x
 - Поддержка выполнения скриптов DSA.
-
-## Версия
-
-**3.9.8.7 — Dual Axis Fast / No Success Popup**
 
 Основные направления разработки: повышение скорости поиска поверхностей, поддержка Instances, работа с вложенными объектами и точное вертикальное размещение.
