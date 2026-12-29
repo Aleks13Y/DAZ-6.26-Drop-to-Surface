@@ -20,6 +20,14 @@
 - **Пропуск скрытых объектов:** исключает невидимые узлы сцены из поиска опор, сокращая ненужную обработку геометрии.
 - **Обработка ошибок:** выводит сообщения при возникновении ошибок, но не показывает дополнительное окно подтверждения после успешного выполнения.
 
+1. Drop selected objects.dsa
+
+Основной скрипт. Опускает один или несколько выбранных объектов вертикально вниз до ближайшей подходящей поверхности. Поддерживает Instances, вложенные поверхности и размещение нескольких предметов друг на друге.
+
+2. Drop selected objects Toolbar Installer.dsa
+
+Установщик кнопки для панели инструментов DAZ Studio. Автоматически регистрирует основной скрипт как команду и добавляет кнопку с пользовательской PNG-иконкой для быстрого запуска.
+
 ## Принцип работы
 
 1. Пользователь выбирает один или несколько предметов в сцене.
@@ -75,6 +83,14 @@ The script automatically detects supporting surfaces using actual mesh geometry,
 - **Performance optimization:** uses bounding-box filtering, local geometry filtering, X/Z spatial indexes, and Y-axis pruning to reduce unnecessary calculations.
 - **Hidden object filtering:** skips invisible scene nodes to avoid unnecessary geometry processing.
 - **Error handling:** displays error messages when problems occur, but does not show a confirmation window after successful execution.
+
+1. Drop selected objects.dsa
+
+Main script. Drops one or multiple selected objects vertically onto the nearest suitable surface below them. Supports Instances, surfaces inside furniture, and stacking multiple objects.
+
+2. Drop selected objects Toolbar Installer.dsa
+
+DAZ Studio toolbar installer. Registers the main script as a custom action and adds a toolbar button with a custom PNG icon for quick access.
 
 ## How It Works
 
