@@ -1,62 +1,3 @@
-# EN DAZ-6.26-Drop-to-Surface
-DAZ Studio object dropping script
-
-# Drop Selected Objects
-
-**Drop Selected Objects** is a DAZ Studio script that drops one or multiple selected objects vertically downward until they reach the nearest suitable surface beneath them.
-
-The script automatically detects supporting surfaces using actual mesh geometry, allowing objects to be placed on tables, shelves, refrigerators, cabinets, and other scene objects.
-
-## Main Features
-
-- **Vertical dropping:** moves selected objects straight downward along the world Y axis.
-- **Transform preservation:** does not intentionally change X and Z coordinates, rotation, or scale.
-- **Real geometry detection:** uses mesh geometry and triangle intersection tests to identify actual supporting surfaces rather than relying solely on bounding boxes.
-- **Automatic support detection:** finds suitable surfaces beneath objects, including tables, shelves, refrigerators, and other furniture.
-- **Instance support:** works with DAZ Studio Instance objects.
-- **Multiple object support:** allows several objects to be selected and dropped in one operation. Objects are processed from lowest to highest, allowing already placed objects to serve as supports for others.
-- **Nested object support:** can detect supporting surfaces inside cabinets and other structures.
-- **Performance optimization:** uses bounding-box filtering, local geometry filtering, X/Z spatial indexes, and Y-axis pruning to reduce unnecessary calculations.
-- **Hidden object filtering:** skips invisible scene nodes to avoid unnecessary geometry processing.
-- **Error handling:** displays error messages when problems occur, but does not show a confirmation window after successful execution.
-
-## How It Works
-
-1. Select one or multiple objects in the scene.
-2. The script examines the scene to find potential supporting objects below the selection.
-3. It filters possible supports using bounding boxes.
-4. It checks the actual mesh geometry of potential supporting surfaces.
-5. It calculates the vertical distance between the selected objects and their supporting surfaces.
-6. The selected objects are moved downward along the world Y axis until they reach their calculated placement positions.
-
-When multiple objects are selected, they are processed sequentially from lowest to highest. Each successfully planned object can become a supporting surface for the next one.
-
-## Usage Examples
-
-- Dropping a cup or glass onto a table.
-- Placing a glass onto a shelf inside a kitchen cabinet.
-- Dropping a flower pot onto the top of a refrigerator.
-- Stacking multiple plates on top of each other.
-- Placing props onto furniture and other scene surfaces.
-- Working with both standard geometry objects and Instances.
-
-## Limitations
-
-The script is designed for vertical object dropping and placement, not for full physics simulation or universal 3D collision detection.
-
-Placement accuracy depends on the geometry and triangulation of the objects being processed.
-
-Nearly vertical and degenerate projected triangles may be excluded from surface detection.
-
-## Requirements
-
-- DAZ Studio 6.x
-- Support for DAZ Script (.dsa)
-
-## Development
-
-The project focuses on fast geometry-based surface detection, multi-object placement, Instance compatibility, support detection inside enclosed furniture, and accurate vertical object dropping.
-
 # RU DAZ-6.26-Drop-to-Surface
 Скрипт для DAZ Studio — автоматическое опускание предметов на поверхности.
 
@@ -115,3 +56,62 @@ The project focuses on fast geometry-based surface detection, multi-object place
 ## Разработка
 
 Основные направления развития проекта: повышение скорости поиска поверхностей, поддержка нескольких объектов и Instances, обнаружение опор внутри мебели и точное вертикальное опускание предметов.
+
+# EN DAZ-6.26-Drop-to-Surface
+DAZ Studio object dropping script
+
+# Drop Selected Objects
+
+**Drop Selected Objects** is a DAZ Studio script that drops one or multiple selected objects vertically downward until they reach the nearest suitable surface beneath them.
+
+The script automatically detects supporting surfaces using actual mesh geometry, allowing objects to be placed on tables, shelves, refrigerators, cabinets, and other scene objects.
+
+## Main Features
+
+- **Vertical dropping:** moves selected objects straight downward along the world Y axis.
+- **Transform preservation:** does not intentionally change X and Z coordinates, rotation, or scale.
+- **Real geometry detection:** uses mesh geometry and triangle intersection tests to identify actual supporting surfaces rather than relying solely on bounding boxes.
+- **Automatic support detection:** finds suitable surfaces beneath objects, including tables, shelves, refrigerators, and other furniture.
+- **Instance support:** works with DAZ Studio Instance objects.
+- **Multiple object support:** allows several objects to be selected and dropped in one operation. Objects are processed from lowest to highest, allowing already placed objects to serve as supports for others.
+- **Nested object support:** can detect supporting surfaces inside cabinets and other structures.
+- **Performance optimization:** uses bounding-box filtering, local geometry filtering, X/Z spatial indexes, and Y-axis pruning to reduce unnecessary calculations.
+- **Hidden object filtering:** skips invisible scene nodes to avoid unnecessary geometry processing.
+- **Error handling:** displays error messages when problems occur, but does not show a confirmation window after successful execution.
+
+## How It Works
+
+1. Select one or multiple objects in the scene.
+2. The script examines the scene to find potential supporting objects below the selection.
+3. It filters possible supports using bounding boxes.
+4. It checks the actual mesh geometry of potential supporting surfaces.
+5. It calculates the vertical distance between the selected objects and their supporting surfaces.
+6. The selected objects are moved downward along the world Y axis until they reach their calculated placement positions.
+
+When multiple objects are selected, they are processed sequentially from lowest to highest. Each successfully planned object can become a supporting surface for the next one.
+
+## Usage Examples
+
+- Dropping a cup or glass onto a table.
+- Placing a glass onto a shelf inside a kitchen cabinet.
+- Dropping a flower pot onto the top of a refrigerator.
+- Stacking multiple plates on top of each other.
+- Placing props onto furniture and other scene surfaces.
+- Working with both standard geometry objects and Instances.
+
+## Limitations
+
+The script is designed for vertical object dropping and placement, not for full physics simulation or universal 3D collision detection.
+
+Placement accuracy depends on the geometry and triangulation of the objects being processed.
+
+Nearly vertical and degenerate projected triangles may be excluded from surface detection.
+
+## Requirements
+
+- DAZ Studio 6.x
+- Support for DAZ Script (.dsa)
+
+## Development
+
+The project focuses on fast geometry-based surface detection, multi-object placement, Instance compatibility, support detection inside enclosed furniture, and accurate vertical object dropping.
