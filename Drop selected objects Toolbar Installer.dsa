@@ -1,0 +1,196 @@
+/*
+    Drop selected objects - Toolbar Installer
+    DAZ Studio 6.x
+
+    Place this installer in the SAME folder as:
+      - Drop selected objects.dsa
+      - Drop selected objects.png
+
+    The installer creates or updates a Custom Action for the main script,
+    creates/reuses a dedicated toolbar named "Drop selected objects",
+    places it at the top of the DAZ Studio window, and saves the interface.
+
+    It does not remove or rebuild the user's other toolbars or menus.
+*/
+(function () {
+    var ACTION_TEXT = "Drop selected objects";
+    var ACTION_DESC = "Vertically drops selected objects onto the nearest suitable support surfaces. Supports multiple objects and DAZ Instances.";
+    var TARGET_SCRIPT_NAME = "Drop selected objects.dsa";
+    var ICON_FILE_NAME = "Drop selected objects.png";
+    var TOOLBAR_NAME = "Drop selected objects";
+    var LOG_PREFIX = "[Drop selected objects Toolbar Installer] ";
+
+    function log(message) {
+        print(LOG_PREFIX + message);
+    }
+
+    function fail(message) {
+        log("ERROR: " + message);
+        MessageBox.warning(message, "Drop selected objects - Toolbar Installer", "&OK", "");
+    }
+
+    function fileExists(path) {
+        var info = new DzFileInfo(path);
+        var exists = info.exists();
+        info.deleteLater();
+        return exists;
+    }
+
+    function normalizePath(path) {
+        return String(path).replace(/\\/g, "/").toLowerCase();
+    }
+
+    function getFolderOfCurrentScript() {
+        var currentFile = getScriptFileName();
+        if (!currentFile || currentFile === "") return "";
+
+        var info = new DzFileInfo(currentFile);
+        var folder = info.path();
+        info.deleteLater();
+        return folder;
+    }
+
+    function findCustomActionByFile(actionMgr, scriptPath) {
+        var wanted = normalizePath(scriptPath);
+        for (var i = 0; i < actionMgr.getNumCustomActions(); i++) {
+            var currentFile = actionMgr.getCustomActionFile(i);
+            if (currentFile && normalizePath(currentFile) === wanted) {
+                return {
+                    index: i,
+                    guid: actionMgr.getCustomActionName(i)
+                };
+            }
+        }
+        return null;
+    }
+
+    function toolbarHasCustomAction(toolbar, actionGuid) {
+        var items = toolbar.getItemList();
+        for (var i = 0; i < items.length; i++) {
+            if (items[i].type === DzToolBarItem.CustomAction &&
+                String(items[i].action) === String(actionGuid)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    var folder = getFolderOfCurrentScript();
+    if (!folder) {
+        fail("Не удалось определить папку установщика. Запусти его двойным щелчком из Content Library.");
+        return;
+    }
+
+    var targetScript = String("%1/%2").arg(folder).arg(TARGET_SCRIPT_NAME);
+    var iconPath = String("%1/%2").arg(folder).arg(ICON_FILE_NAME);
+
+    log("Installer folder: " + folder);
+    log("Target script: " + targetScript);
+    log("Icon file: " + iconPath);
+
+    if (!fileExists(targetScript)) {
+        fail("Не найден основной скрипт:\n\n" + targetScript +
+             "\n\nПоложи файл Drop selected objects.dsa рядом с установщиком.");
+        return;
+    }
+
+    if (!fileExists(iconPath)) {
+        log("Icon not found; the action will use the default icon.");
+        iconPath = "";
+    }
+
+    var actionMgr = MainWindow.getActionMgr();
+    if (!actionMgr) {
+        fail("Не удалось получить Action Manager DAZ Studio.");
+        return;
+    }
+
+    var existing = findCustomActionByFile(actionMgr, targetScript);
+    var actionGuid = "";
+
+    if (existing && existing.guid) {
+        actionGuid = existing.guid;
+        actionMgr.setCustomActionText(existing.index, ACTION_TEXT);
+        actionMgr.setCustomActionDescription(existing.index, ACTION_DESC);
+        if (iconPath !== "") {
+            actionMgr.setCustomActionIcon(existing.index, iconPath);
+        }
+        if (typeof actionMgr.setCustomActionShowTextWithIcon === "function") {
+            actionMgr.setCustomActionShowTextWithIcon(existing.index, true);
+        }
+        log("Updated existing Custom Action: " + actionGuid);
+    } else {
+        actionGuid = actionMgr.addCustomAction(
+            ACTION_TEXT,
+            ACTION_DESC,
+            targetScript,
+            true,
+            "",
+            iconPath
+        );
+        log("Created Custom Action: " + actionGuid);
+
+        if (actionGuid && actionGuid !== "" &&
+            typeof actionMgr.setCustomActionShowTextWithIcon === "function") {
+            var newIndex = findCustomActionByFile(actionMgr, targetScript);
+            if (newIndex) actionMgr.setCustomActionShowTextWithIcon(newIndex.index, true);
+        }
+    }
+
+    if (!actionGuid || actionGuid === "") {
+        fail("DAZ Studio не вернула идентификатор Custom Action.");
+        return;
+    }
+
+    var paneMgr = MainWindow.getPaneMgr();
+    if (!paneMgr) {
+        fail("Не удалось получить Pane Manager DAZ Studio.");
+        return;
+    }
+
+    var toolbar = paneMgr.findToolBar(TOOLBAR_NAME);
+    if (!toolbar) {
+        toolbar = paneMgr.createToolBar(TOOLBAR_NAME);
+        log("Created toolbar: " + TOOLBAR_NAME);
+    } else {
+        log("Reused toolbar: " + TOOLBAR_NAME);
+    }
+
+    if (!toolbar) {
+        fail("Не удалось создать или найти панель Drop selected objects.");
+        return;
+    }
+
+    if (!toolbarHasCustomAction(toolbar, actionGuid)) {
+        toolbar.insertCustomAction(actionGuid, -1);
+        log("Inserted the main script action into the toolbar.");
+    } else {
+        log("The main script action is already on the toolbar.");
+    }
+
+    // Docking at the top also makes a hidden toolbar visible.
+    toolbar.dock(DzToolBar.ToolBarTop);
+    toolbar.setClosed(false);
+
+    var saved = actionMgr.saveInterfaceFiles();
+    log("saveInterfaceFiles returned: " + saved);
+    log("Toolbar item count: " + toolbar.getNumItems());
+    log("Toolbar closed: " + toolbar.isClosed());
+    log("Toolbar docked area: " + toolbar.dockedArea());
+
+    if (!toolbar.isClosed() && toolbar.getNumItems() > 0) {
+        MessageBox.information(
+            "Кнопка Drop selected objects зарегистрирована.\n\n" +
+            "Панель: " + TOOLBAR_NAME + "\n" +
+            "Скрипт: " + targetScript + "\n" +
+            "Иконка: " + (iconPath !== "" ? iconPath : "не найдена — используется значок по умолчанию") + "\n\n" +
+            "Интерфейс сохранён: " + (saved ? "да" : "нет") + "\n\n" +
+            "Если панель не видна, проверь Window → Workspace → Toolbars → Drop selected objects.",
+            "Drop selected objects - Установка",
+            "&OK"
+        );
+    } else {
+        fail("Custom Action создан, но панель не стала видимой.\n\n" +
+             "Посмотри последние строки DAZ Log с префиксом " + LOG_PREFIX + ".");
+    }
+})();

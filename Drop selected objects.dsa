@@ -1,0 +1,1643 @@
+
+/*
+    Drop selected objects 4.0
+    Multi-object placement - geometry-node-only scan with direct Instance support
+
+    DAZ Studio 6.x
+
+    Moves selected objects vertically along WORLD Y, from lowest to highest.
+    Supports can be at any vertical distance below each selected object,
+    including shelves inside an enclosing object such as a cabinet.
+
+    Performance strategy:
+    - Scene.getNodeList() returns all scene nodes, including nested groups,
+      bones and other transform-only nodes.
+    - Skip nodes without direct geometry or a valid direct Instance target
+      BEFORE calling getWSBoundingBox(). This avoids repeatedly evaluating
+      aggregate bounding boxes on nested DzGroupNode parents.
+    - Child mesh nodes remain in Scene.getNodeList() and are still considered.
+    - Cache the direct geometry/Instance source with each support node.
+    - First use the fast 3.6-style filter for ordinary supports: their top
+      must be at or below the moving object's base.
+    - Allow an above-base/enclosing box only when its complete 3D bounding box
+      contains the complete moving object's bounding box (cabinet around glass).
+    - This prevents unrelated tall objects that merely overlap in X/Z from
+      becoming expensive geometry candidates for an ordinary object in the air.
+    - Filter individual support triangles by their actual Y ranges.
+    - Ignore triangle pairs whose candidate surface is above the moving
+      triangle; choose the nearest non-negative vertical gap.
+    - Sort possible supports from top to bottom by bounding-box height.
+    - Permit enclosing containers (cabinet/fridge) only when their X/Z
+      footprint is local enough; reject room/scene-level boxes.
+    - Prefer tighter enclosing candidates at equal height.
+    - Use local triangle filtering for dense support meshes only.
+    - Keep full geometry for ordinary-sized props such as tables and shelves.
+    - If a dense mesh yields no local triangles, retry it without the filter.
+    - Load candidate geometry lazily, one candidate at a time.
+    - Keep the nearest real surface with safe bounding-box height pruning;
+      loose boxes cannot incorrectly stop the search.
+    - Use dual X/Z interval indexes and scan only the smaller overlap range.
+    - Keep a single global triangle-pair safety budget.
+
+    X, Z, rotation and scale are not intentionally changed.
+    Uses the existing cached-mesh approach from version 3.4/3.5.
+    No Timeline, animation, dForce or physics.
+
+    Limitations:
+    - Uses X/Z projected triangle intersections.
+    - Nearly vertical triangles are skipped.
+    - Quads are split along one diagonal.
+    - This is not a universal 3D collision engine.
+    - Selected nodes should be independent objects, not parent/child selections.
+    - Supports ordinary geometry nodes and DzInstanceNode instances. Groups/null
+      nodes without their own geometry are not expanded recursively.
+    - Instance nodes use their direct target node's cached mesh and the
+      instance's own world transform.
+    - Group/null nodes without their own geometry are skipped. Their child
+      mesh nodes are found independently in Scene.getNodeList(); no recursive
+      group expansion is needed.
+    - For a combined cabinet/appliance mesh, the whole mesh must still be read
+      once; only triangle pairs relevant to the moving object's X/Z footprint
+      and downward path are tested.
+    - Enclosing-box filtering uses true 3D containment plus an X/Z footprint
+      ratio to avoid treating a whole room or scene root as a local container.
+    - Supports are tested from highest potential contact downward; the first
+      candidate with a valid real triangle surface is used. Very loose bounding
+      boxes can affect candidate order, so this favors speed over a universal
+      exact 3D collision search.
+*/
+
+(function () {
+
+    // ------------------------------------------------------------
+    // SETTINGS
+    // ------------------------------------------------------------
+
+    var EPSILON = 0.00001;
+    var CONTACT_OFFSET = 0.001;
+    var MAX_TRIANGLES_PER_OBJECT = 1000000;
+    var MAX_PAIR_TESTS = 2500000; // Total budget for this placement, not per support.
+    // A containing box with an enormous X/Z footprint is usually a room or
+    // scene-level parent, not a local cabinet/fridge around the moving item.
+    // This is a footprint ratio (not 3D volume), so tall/large furniture can
+    // still qualify as an enclosing support.
+    var MAX_ENCLOSING_FOOTPRINT_RATIO = 5000;
+    // Small/medium props (tables, shelves, countertops) are processed without
+    // the local triangle filter. It is intended mainly to reduce allocations
+    // for very dense combined appliance/cabinet meshes.
+    var LOCAL_FILTER_MIN_FACETS = 20000;
+
+    // Diagnostics are written to the DAZ log. Successful runs do not show a popup.
+    // The placement search uses dual X/Z broadphase indexes to avoid scanning
+    // large numbers of irrelevant support triangles.
+    var DIAG_ENABLED = true;
+    var DIAG_START_MS = new Date().getTime();
+    var DIAG = {
+        nodeListMs: 0,
+        sceneScanMs: 0,
+        hiddenNodesSkipped: 0,
+        nodesVisited: 0,
+        geometryNodes: 0,
+        selectedMeshMs: 0,
+        supportGeometryMs: 0,
+        getCachedGeomMs: 0,
+        vertexReadMs: 0,
+        facetReadMs: 0,
+        geometryBuildMs: 0,
+        verticesRead: 0,
+        facetsRead: 0,
+        trianglesBuilt: 0,
+        triangleIndexMs: 0,
+        supportBuildMs: 0,
+        candidateSortMs: 0,
+        candidateLoopMs: 0,
+        pairCalculationMs: 0,
+        pairTests: 0,
+        broadphaseChecks: 0,
+        slowGeometry: []
+    };
+
+    function diagNow() {
+        return new Date().getTime();
+    }
+
+    function diagRecordSlowGeometry(node, elapsedMs, vertexCount, facetCount, triangleCount) {
+        if (!DIAG_ENABLED || elapsedMs < 100) return;
+        var name = node && typeof node.getName === "function"
+            ? node.getName() : "(unknown node)";
+        DIAG.slowGeometry.push({
+            name: name, ms: elapsedMs, vertices: vertexCount,
+            facets: facetCount, triangles: triangleCount
+        });
+        DIAG.slowGeometry.sort(function (a, b) { return b.ms - a.ms; });
+        if (DIAG.slowGeometry.length > 10) DIAG.slowGeometry.length = 10;
+    }
+
+    function printDiagnostics(finalLabel) {
+        if (!DIAG_ENABLED) return;
+        var totalMs = diagNow() - DIAG_START_MS;
+        print("[Drop selected objects 4.0] ===== " + finalLabel + " =====");
+        print("[Drop selected objects 4.0] total=" + totalMs +
+              " ms; nodeList=" + DIAG.nodeListMs +
+              " ms; sceneScan=" + DIAG.sceneScanMs +
+              " ms; supportBuild=" + DIAG.supportBuildMs + " ms");
+        print("[Drop selected objects 4.0] nodesVisited=" + DIAG.nodesVisited +
+              "; hiddenSkipped=" + DIAG.hiddenNodesSkipped +
+              "; geometryNodes=" + DIAG.geometryNodes);
+        print("[Drop selected objects 4.0] selectedMesh=" + DIAG.selectedMeshMs +
+              " ms; supportGeometry=" + DIAG.supportGeometryMs +
+              " ms; getCachedGeom=" + DIAG.getCachedGeomMs + " ms");
+        print("[Drop selected objects 4.0] vertexRead=" + DIAG.vertexReadMs +
+              " ms (" + DIAG.verticesRead + " vertices); facetRead=" +
+              DIAG.facetReadMs + " ms (" + DIAG.facetsRead + " facets)");
+        print("[Drop selected objects 4.0] geometryBuild=" + DIAG.geometryBuildMs +
+              " ms; trianglesBuilt=" + DIAG.trianglesBuilt +
+              "; triangleIndex=" + DIAG.triangleIndexMs + " ms");
+        print("[Drop selected objects 4.0] candidateSort=" + DIAG.candidateSortMs +
+              " ms; candidateLoop=" + DIAG.candidateLoopMs +
+              " ms; pairCalculation=" + DIAG.pairCalculationMs +
+              " ms; pairTests=" + DIAG.pairTests +
+              "; broadphaseChecks=" + DIAG.broadphaseChecks);
+        for (var di = 0; di < DIAG.slowGeometry.length; di++) {
+            var item = DIAG.slowGeometry[di];
+            print("[Drop selected objects 4.0] SLOW MESH: " + item.name +
+                  " | " + item.ms + " ms | vertices=" + item.vertices +
+                  " | facets=" + item.facets + " | triangles=" + item.triangles);
+        }
+        print("[Drop selected objects 4.0] ===== END DIAGNOSTICS =====");
+    }
+
+
+    // ------------------------------------------------------------
+    // BASIC HELPERS
+    // ------------------------------------------------------------
+
+    function showWarning(message) {
+        MessageBox.warning(message, "Drop selected objects 4.0", "&OK", "");
+    }
+
+    function cross2(ax, az, bx, bz) {
+        return ax * bz - az * bx;
+    }
+
+    function crossPoints(a, b, p) {
+        return cross2(b.x - a.x, b.z - a.z, p.x - a.x, p.z - a.z);
+    }
+
+    function minValue(a, b) { return a < b ? a : b; }
+    function maxValue(a, b) { return a > b ? a : b; }
+
+    function getWorldBox(node) {
+        if (!node || typeof node.getWSBoundingBox !== "function") return null;
+
+        var box = node.getWSBoundingBox();
+        if (!box || !box.isValid()) return null;
+
+        return {
+            minX: box.minX, maxX: box.maxX,
+            minY: box.minY, maxY: box.maxY,
+            minZ: box.minZ, maxZ: box.maxZ
+        };
+    }
+
+    function boxesOverlapXZ(a, b) {
+        if (a.maxX < b.minX - EPSILON) return false;
+        if (a.minX > b.maxX + EPSILON) return false;
+        if (a.maxZ < b.minZ - EPSILON) return false;
+        if (a.minZ > b.maxZ + EPSILON) return false;
+        return true;
+    }
+
+    // Return the size of a box. Smaller enclosing boxes are more likely to
+    // represent the actual cabinet/appliance containing the moving item,
+    // rather than a room or large parent environment.
+    function getBoxVolume(box) {
+        var sx = maxValue(0, box.maxX - box.minX);
+        var sy = maxValue(0, box.maxY - box.minY);
+        var sz = maxValue(0, box.maxZ - box.minZ);
+        return sx * sy * sz;
+    }
+
+    // A tall node is treated as an enclosing support only when it contains
+    // the whole moving object's world-space box, not merely when it overlaps
+    // the object's X/Z footprint. This keeps cabinets valid for glasses that
+    // are actually inside them, while rejecting unrelated tall scene objects.
+    function boxContains3D(outer, inner) {
+        return outer.minX <= inner.minX + EPSILON &&
+               outer.maxX >= inner.maxX - EPSILON &&
+               outer.minY <= inner.minY + EPSILON &&
+               outer.maxY >= inner.maxY - EPSILON &&
+               outer.minZ <= inner.minZ + EPSILON &&
+               outer.maxZ >= inner.maxZ - EPSILON;
+    }
+
+    // Ignore only implausibly wide enclosing boxes (room / scene roots).
+    // Using X/Z footprint instead of 3D volume avoids rejecting tall or
+    // vertically loose furniture such as cabinets, refrigerators and tables.
+    function getEnclosingFootprintRatio(outer, inner) {
+        var outerWidth = maxValue(0, outer.maxX - outer.minX);
+        var outerDepth = maxValue(0, outer.maxZ - outer.minZ);
+        var innerWidth = maxValue(0, inner.maxX - inner.minX);
+        var innerDepth = maxValue(0, inner.maxZ - inner.minZ);
+        var innerArea = innerWidth * innerDepth;
+        if (innerArea <= EPSILON) return Number.POSITIVE_INFINITY;
+        return (outerWidth * outerDepth) / innerArea;
+    }
+
+    function isReasonableEnclosingBox(outer, inner) {
+        return getEnclosingFootprintRatio(outer, inner) <=
+            MAX_ENCLOSING_FOOTPRINT_RATIO;
+    }
+
+    // ------------------------------------------------------------
+    // TRIANGLES
+    // ------------------------------------------------------------
+
+    function makeTriangle(a, b, c) {
+        var area = crossPoints(a, b, c);
+        if (Math.abs(area) < EPSILON) return null;
+
+        return {
+            a: a, b: b, c: c, area: area,
+
+            minX: minValue(a.x, minValue(b.x, c.x)),
+            maxX: maxValue(a.x, maxValue(b.x, c.x)),
+
+            minZ: minValue(a.z, minValue(b.z, c.z)),
+            maxZ: maxValue(a.z, maxValue(b.z, c.z)),
+
+            minY: minValue(a.y, minValue(b.y, c.y)),
+            maxY: maxValue(a.y, maxValue(b.y, c.y))
+        };
+    }
+
+    function sortTrianglesByMinX(triangles) {
+        var sorted = triangles.slice(0);
+
+        sorted.sort(function (a, b) {
+            return a.minX - b.minX;
+        });
+
+        return sorted;
+    }
+
+    function sortTrianglesByMinZ(triangles) {
+        var sorted = triangles.slice(0);
+
+        sorted.sort(function (a, b) {
+            return a.minZ - b.minZ;
+        });
+
+        return sorted;
+    }
+
+    function sortTrianglesByMinY(triangles) {
+        var sorted = triangles.slice(0);
+
+        sorted.sort(function (a, b) {
+            return a.minY - b.minY;
+        });
+
+        return sorted;
+    }
+
+    // Keep only support triangles that are not wholly above the moving
+    // object's current top. Such triangles cannot be hit by a downward drop.
+    // This is a conservative filter: triangles crossing the current vertical
+    // span are retained.
+    function filterSupportTrianglesForDownwardPath(triangles, movingMaxY) {
+        var relevant = [];
+        for (var i = 0; i < triangles.length; i++) {
+            if (triangles[i].minY <= movingMaxY + EPSILON) {
+                relevant.push(triangles[i]);
+            }
+        }
+        return relevant;
+    }
+
+    // ------------------------------------------------------------
+    // PREFIX MAX X / Z INDEXES
+    //
+    // For every triangle, prefixMaxX stores the largest maxX
+    // among all triangles from index 0 through the current index.
+    //
+    // Since the array is sorted by minX, prefixMaxX is monotonic.
+    // This allows binary search for the first possible X overlap.
+    // ------------------------------------------------------------
+
+    function prepareSupportIndex(sortedTriangles) {
+        var currentMaxX = Number.NEGATIVE_INFINITY;
+
+        for (var i = 0; i < sortedTriangles.length; i++) {
+            var triangle = sortedTriangles[i];
+
+            if (triangle.maxX > currentMaxX) {
+                currentMaxX = triangle.maxX;
+            }
+
+            triangle.prefixMaxX = currentMaxX;
+        }
+    }
+
+    function prepareSupportIndexZ(sortedTriangles) {
+        var currentMaxZ = Number.NEGATIVE_INFINITY;
+
+        for (var i = 0; i < sortedTriangles.length; i++) {
+            var triangle = sortedTriangles[i];
+
+            if (triangle.maxZ > currentMaxZ) {
+                currentMaxZ = triangle.maxZ;
+            }
+
+            triangle.prefixMaxZ = currentMaxZ;
+        }
+    }
+
+    function findFirstMinGreaterThan(sortedTriangles, maxMinValue, minField) {
+        var low = 0;
+        var high = sortedTriangles.length;
+
+        while (low < high) {
+            var middle = Math.floor((low + high) / 2);
+            if (sortedTriangles[middle][minField] <= maxMinValue) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+
+        return low;
+    }
+
+    function findFirstPossibleSupportIndex(sortedSupportTriangles, minX) {
+        var low = 0;
+        var high = sortedSupportTriangles.length - 1;
+        var result = sortedSupportTriangles.length;
+
+        while (low <= high) {
+            var middle = Math.floor((low + high) / 2);
+
+            if (sortedSupportTriangles[middle].prefixMaxX >= minX) {
+                result = middle;
+                high = middle - 1;
+            } else {
+                low = middle + 1;
+            }
+        }
+
+        return result;
+    }
+
+    function findFirstPossibleSupportIndexZ(sortedSupportTriangles, minZ) {
+        var low = 0;
+        var high = sortedSupportTriangles.length - 1;
+        var result = sortedSupportTriangles.length;
+
+        while (low <= high) {
+            var middle = Math.floor((low + high) / 2);
+
+            if (sortedSupportTriangles[middle].prefixMaxZ >= minZ) {
+                result = middle;
+                high = middle - 1;
+            } else {
+                low = middle + 1;
+            }
+        }
+
+        return result;
+    }
+
+    // Resolve only direct geometry or a DzInstanceNode's direct target.
+    // Unlike the previous 3.9 build, this deliberately does NOT walk group
+    // descendants: recursive expansion made large scenes much slower.
+    function getMeshSourceInfo(node) {
+        if (!node) return null;
+
+        var obj = null;
+        if (typeof node.getObject === "function") {
+            obj = node.getObject();
+        }
+
+        if (obj) {
+            return {
+                object: obj,
+                sourceNode: node,
+                isInstanceTarget: false
+            };
+        }
+
+        // DAZ DzInstanceNode has no object of its own; its geometry belongs
+        // to the target node returned by getTarget().
+        if (typeof node.getTarget === "function") {
+            var targetNode = node.getTarget();
+            if (targetNode && typeof targetNode.getObject === "function") {
+                var targetObject = targetNode.getObject();
+                if (targetObject) {
+                    return {
+                        object: targetObject,
+                        sourceNode: targetNode,
+                        isInstanceTarget: true
+                    };
+                }
+            }
+        }
+
+        return null;
+    }
+
+    function triangleVerticesRelevantForDrop(a, b, c, effectiveFilterBox) {
+        if (!effectiveFilterBox) return true;
+
+        // Cheap vertex-range rejection before allocating a triangle object.
+        var minX = minValue(a.x, minValue(b.x, c.x));
+        var maxX = maxValue(a.x, maxValue(b.x, c.x));
+        var minY = minValue(a.y, minValue(b.y, c.y));
+        var minZ = minValue(a.z, minValue(b.z, c.z));
+        var maxZ = maxValue(a.z, maxValue(b.z, c.z));
+
+        if (maxX < effectiveFilterBox.minX - EPSILON ||
+            minX > effectiveFilterBox.maxX + EPSILON ||
+            maxZ < effectiveFilterBox.minZ - EPSILON ||
+            minZ > effectiveFilterBox.maxZ + EPSILON) {
+            return false;
+        }
+
+        // The downward path begins at the moving object's current bottom.
+        // A triangle fully above that level cannot support this drop. Using
+        // maxY here included triangles inside the object's vertical span.
+        return minY <= effectiveFilterBox.minY + EPSILON;
+    }
+
+    function getWorldTriangles(node, sourceInfo, filterBox) {
+        var geometryCallStart = diagNow();
+        sourceInfo = sourceInfo || getMeshSourceInfo(node);
+
+        if (!sourceInfo || !sourceInfo.object) {
+            return { triangles: null, error: "Object has no geometry or valid Instance target." };
+        }
+
+        var cacheGeomStart = diagNow();
+        var mesh = sourceInfo.object.getCachedGeom();
+        DIAG.getCachedGeomMs += diagNow() - cacheGeomStart;
+        if (!mesh) {
+            return { triangles: null, error: "Could not obtain cached geometry." };
+        }
+
+        if (typeof mesh.getNumVertices !== "function" ||
+            typeof mesh.getVertex !== "function" ||
+            typeof mesh.getNumFacets !== "function" ||
+            typeof mesh.getFacet !== "function") {
+            return {
+                triangles: null,
+                error: "Cached geometry does not expose the required mesh methods."
+            };
+        }
+
+        var vertexCount = mesh.getNumVertices();
+        var facetCount = mesh.getNumFacets();
+
+        if (vertexCount <= 0 || facetCount <= 0) {
+            return { triangles: null, error: "Mesh is empty." };
+        }
+
+        if (facetCount > MAX_TRIANGLES_PER_OBJECT) {
+            return {
+                triangles: null,
+                error: "Mesh has " + facetCount +
+                    " facets. Safety limit: " + MAX_TRIANGLES_PER_OBJECT + "."
+            };
+        }
+
+        // Avoid aggressive footprint filtering on ordinary-sized props.
+        // Their full triangle set is usually cheap and is more reliable for
+        // thin tabletops / meshes with unusual triangulation.
+        var effectiveFilterBox = filterBox;
+        if (effectiveFilterBox && facetCount < LOCAL_FILTER_MIN_FACETS) {
+            effectiveFilterBox = null;
+        }
+
+        // Cached geometry is treated as world-space for ordinary nodes, as in
+        // 3.8. For an Instance, remap each target-world vertex into target
+        // local space and then into this Instance's world space.
+        var sourceInverse = null;
+        var instanceTransform = null;
+
+        if (sourceInfo.isInstanceTarget) {
+            if (typeof sourceInfo.sourceNode.getWSTransform !== "function" ||
+                typeof node.getWSTransform !== "function") {
+                return {
+                    triangles: null,
+                    error: "Instance transform methods are unavailable."
+                };
+            }
+
+            var sourceTransform = sourceInfo.sourceNode.getWSTransform();
+            instanceTransform = node.getWSTransform();
+
+            if (!sourceTransform || !instanceTransform ||
+                typeof sourceTransform.inverse !== "function" ||
+                typeof sourceTransform.multVec !== "function" ||
+                typeof instanceTransform.multVec !== "function") {
+                return {
+                    triangles: null,
+                    error: "Could not build the Instance world-space transform."
+                };
+            }
+
+            sourceInverse = sourceTransform.inverse();
+        }
+
+        var vertices = [];
+        var i;
+        var vertexReadStart = diagNow();
+
+        for (i = 0; i < vertexCount; i++) {
+            var v = mesh.getVertex(i);
+            if (!v) {
+                return {
+                    triangles: null,
+                    error: "Could not read vertex " + i + "."
+                };
+            }
+
+            var vx = v.x;
+            var vy = v.y;
+            var vz = v.z;
+
+            if (sourceInverse) {
+                var targetLocal = sourceInverse.multVec(new DzVec3(vx, vy, vz));
+                var instanceWorld = instanceTransform.multVec(targetLocal);
+                vx = instanceWorld.x;
+                vy = instanceWorld.y;
+                vz = instanceWorld.z;
+            }
+
+            vertices.push({ x: vx, y: vy, z: vz });
+        }
+
+        DIAG.vertexReadMs += diagNow() - vertexReadStart;
+        DIAG.verticesRead += vertexCount;
+
+        var triangles = [];
+        var skipped = 0;
+        var facetReadStart = diagNow();
+
+        for (i = 0; i < facetCount; i++) {
+            var facet = mesh.getFacet(i);
+            if (!facet) continue;
+
+            var i1 = facet.vertIdx1;
+            var i2 = facet.vertIdx2;
+            var i3 = facet.vertIdx3;
+            var i4 = facet.vertIdx4;
+
+            if (i1 < 0 || i2 < 0 || i3 < 0 ||
+                i1 >= vertexCount || i2 >= vertexCount || i3 >= vertexCount) {
+                continue;
+            }
+
+            var a = vertices[i1];
+            var b = vertices[i2];
+            var c = vertices[i3];
+            if (triangleVerticesRelevantForDrop(a, b, c, effectiveFilterBox)) {
+                var tri = makeTriangle(a, b, c);
+                if (tri) triangles.push(tri);
+                else skipped++;
+            }
+
+            if (i4 >= 0 && i4 < vertexCount) {
+                var d = vertices[i4];
+                if (triangleVerticesRelevantForDrop(a, c, d, effectiveFilterBox)) {
+                    var tri2 = makeTriangle(a, c, d);
+                    if (tri2) triangles.push(tri2);
+                    else skipped++;
+                }
+            }
+
+            if (triangles.length > MAX_TRIANGLES_PER_OBJECT) {
+                return {
+                    triangles: null,
+                    error: "Triangulated mesh exceeds the safety limit of " +
+                        MAX_TRIANGLES_PER_OBJECT + " triangles."
+                };
+            }
+        }
+
+        DIAG.facetReadMs += diagNow() - facetReadStart;
+        DIAG.facetsRead += facetCount;
+        DIAG.trianglesBuilt += triangles.length;
+        DIAG.geometryBuildMs += diagNow() - geometryCallStart;
+        diagRecordSlowGeometry(node, diagNow() - geometryCallStart,
+                               vertexCount, facetCount, triangles.length);
+
+        if (triangles.length === 0) {
+            return {
+                triangles: null,
+                error: effectiveFilterBox
+                    ? "No usable triangles overlap the moving object's X/Z footprint and downward path."
+                    : "No usable triangles. The mesh may contain only vertical or degenerate X/Z projections."
+            };
+        }
+
+        return { triangles: triangles, skipped: skipped, error: null };
+    }
+
+    // ------------------------------------------------------------
+    // OPTIMIZED VERTICAL SHIFT
+    // ------------------------------------------------------------
+
+    function shiftTrianglesYSorted(source, deltaY) {
+        var result = new Array(source.length);
+
+        for (var i = 0; i < source.length; i++) {
+            var t = source[i];
+
+            var a = {
+                x: t.a.x,
+                y: t.a.y + deltaY,
+                z: t.a.z
+            };
+
+            var b = {
+                x: t.b.x,
+                y: t.b.y + deltaY,
+                z: t.b.z
+            };
+
+            var c = {
+                x: t.c.x,
+                y: t.c.y + deltaY,
+                z: t.c.z
+            };
+
+            result[i] = {
+                a: a,
+                b: b,
+                c: c,
+                area: t.area,
+
+                minX: t.minX,
+                maxX: t.maxX,
+                minZ: t.minZ,
+                maxZ: t.maxZ,
+
+                minY: t.minY + deltaY,
+                maxY: t.maxY + deltaY,
+
+                // X coordinates and sort order do not change.
+                prefixMaxX: t.prefixMaxX,
+                prefixMaxZ: t.prefixMaxZ
+            };
+        }
+
+        // Source is already sorted by minX.
+        // Vertical movement does not change minX or prefixMaxX.
+        return result;
+    }
+
+    // ------------------------------------------------------------
+    // TRIANGLE OVERLAP / HEIGHT
+    // ------------------------------------------------------------
+
+    function trianglesOverlapXZ(a, b) {
+        if (a.maxX < b.minX - EPSILON ||
+            a.minX > b.maxX + EPSILON) return false;
+
+        if (a.maxZ < b.minZ - EPSILON ||
+            a.minZ > b.maxZ + EPSILON) return false;
+
+        return true;
+    }
+
+    function lineIntersection(s, e, a, b) {
+        var ds = crossPoints(a, b, s);
+        var de = crossPoints(a, b, e);
+        var denominator = ds - de;
+
+        if (Math.abs(denominator) < EPSILON) {
+            return {
+                x: (s.x + e.x) * 0.5,
+                z: (s.z + e.z) * 0.5
+            };
+        }
+
+        var t = ds / denominator;
+
+        return {
+            x: s.x + (e.x - s.x) * t,
+            z: s.z + (e.z - s.z) * t
+        };
+    }
+
+    function clipPolygonAgainstEdge(polygon, edgeA, edgeB, orientation) {
+        var output = [];
+
+        if (polygon.length === 0) return output;
+
+        var previous = polygon[polygon.length - 1];
+
+        var previousInside =
+            crossPoints(edgeA, edgeB, previous) * orientation >= -EPSILON;
+
+        for (var i = 0; i < polygon.length; i++) {
+            var current = polygon[i];
+
+            var currentInside =
+                crossPoints(edgeA, edgeB, current) * orientation >= -EPSILON;
+
+            if (currentInside) {
+                if (!previousInside) {
+                    output.push(lineIntersection(
+                        previous, current, edgeA, edgeB
+                    ));
+                }
+
+                output.push(current);
+
+            } else if (previousInside) {
+                output.push(lineIntersection(
+                    previous, current, edgeA, edgeB
+                ));
+            }
+
+            previous = current;
+            previousInside = currentInside;
+        }
+
+        return output;
+    }
+
+    function getTriangleOverlapPolygon(a, b) {
+        if (!trianglesOverlapXZ(a, b)) return [];
+
+        var polygon = [
+            { x: a.a.x, z: a.a.z },
+            { x: a.b.x, z: a.b.z },
+            { x: a.c.x, z: a.c.z }
+        ];
+
+        var orientation = b.area >= 0 ? 1 : -1;
+
+        polygon = clipPolygonAgainstEdge(
+            polygon, b.a, b.b, orientation
+        );
+
+        polygon = clipPolygonAgainstEdge(
+            polygon, b.b, b.c, orientation
+        );
+
+        polygon = clipPolygonAgainstEdge(
+            polygon, b.c, b.a, orientation
+        );
+
+        return polygon;
+    }
+
+    function getTriangleHeight(triangle, x, z) {
+        var a = triangle.a;
+        var b = triangle.b;
+        var c = triangle.c;
+
+        var denominator = triangle.area;
+
+        if (Math.abs(denominator) < EPSILON) return null;
+
+        var w1 = (
+            (b.x - x) * (c.z - z) -
+            (b.z - z) * (c.x - x)
+        ) / denominator;
+
+        var w2 = (
+            (c.x - x) * (a.z - z) -
+            (c.z - z) * (a.x - x)
+        ) / denominator;
+
+        var w3 = 1.0 - w1 - w2;
+
+        return w1 * a.y + w2 * b.y + w3 * c.y;
+    }
+
+    function getTrianglePairGap(moving, support) {
+        var polygon = getTriangleOverlapPolygon(moving, support);
+
+        if (polygon.length < 1) return null;
+
+        var minimumGap = Number.POSITIVE_INFINITY;
+
+        for (var i = 0; i < polygon.length; i++) {
+            var p = polygon[i];
+
+            var movingY = getTriangleHeight(moving, p.x, p.z);
+            var supportY = getTriangleHeight(support, p.x, p.z);
+
+            if (movingY === null || supportY === null) continue;
+
+            var gap = movingY - supportY;
+
+            if (gap < minimumGap) {
+                minimumGap = gap;
+            }
+        }
+
+        return minimumGap === Number.POSITIVE_INFINITY
+            ? null
+            : minimumGap;
+    }
+
+    // ------------------------------------------------------------
+    // OBJECT GAP
+    //
+    // Support triangles must already be sorted by minX and have
+    // prefixMaxX values prepared.
+    // ------------------------------------------------------------
+
+    function getObjectGap(sortedMovingTrianglesByMinY, sortedSupportTrianglesX,
+                          sortedSupportTrianglesZ, movingMaxY,
+                          currentBestGap, remainingPairTests) {
+        var bestGap = Number.POSITIVE_INFINITY;
+        var pruningGap = currentBestGap;
+        var pairTests = 0;
+        var broadphaseChecks = 0;
+        var pairLimit = remainingPairTests;
+        var maxSupportY = Number.NEGATIVE_INFINITY;
+
+        if (pairLimit === undefined || pairLimit === null) {
+            pairLimit = MAX_PAIR_TESTS;
+        }
+
+        if (!sortedSupportTrianglesZ || sortedSupportTrianglesZ.length === 0 ||
+            !sortedSupportTrianglesX || sortedSupportTrianglesX.length === 0) {
+            return { gap: null, aborted: false, pairTests: 0, broadphaseChecks: 0 };
+        }
+
+        // Find the highest support point that is not wholly above the moving
+        // object's current top. This gives a conservative lower bound for
+        // every moving triangle before any X/Z range scan begins.
+        for (var sy = 0; sy < sortedSupportTrianglesX.length; sy++) {
+            var supportForHeight = sortedSupportTrianglesX[sy];
+            if (supportForHeight.minY <= movingMaxY + EPSILON &&
+                supportForHeight.maxY > maxSupportY) {
+                maxSupportY = supportForHeight.maxY;
+            }
+        }
+
+        if (maxSupportY === Number.NEGATIVE_INFINITY) {
+            return { gap: null, aborted: false, pairTests: 0, broadphaseChecks: 0 };
+        }
+
+        // Moving triangles are sorted from the lowest surface upward. Once a
+        // triangle's minimum possible gap cannot beat the best known gap,
+        // every later triangle is also unable to improve the result.
+        for (var i = 0; i < sortedMovingTrianglesByMinY.length; i++) {
+            var moving = sortedMovingTrianglesByMinY[i];
+
+            if (pruningGap < Number.POSITIVE_INFINITY &&
+                moving.minY - maxSupportY >= pruningGap - EPSILON) {
+                break;
+            }
+
+            // Find the possible X and Z overlap ranges independently.
+            // Iterating the smaller range avoids scanning thousands of
+            // triangles that overlap on X but are nowhere near on Z (or vice versa).
+            var startX = findFirstPossibleSupportIndex(
+                sortedSupportTrianglesX, moving.minX - EPSILON
+            );
+            var endX = findFirstMinGreaterThan(
+                sortedSupportTrianglesX, moving.maxX + EPSILON, "minX"
+            );
+            var countX = endX - startX;
+
+            if (countX <= 0) continue;
+
+            var startZ = findFirstPossibleSupportIndexZ(
+                sortedSupportTrianglesZ, moving.minZ - EPSILON
+            );
+            var endZ = findFirstMinGreaterThan(
+                sortedSupportTrianglesZ, moving.maxZ + EPSILON, "minZ"
+            );
+            var countZ = endZ - startZ;
+
+            if (countZ <= 0) continue;
+
+            var scanByX = countX <= countZ;
+            var source = scanByX ? sortedSupportTrianglesX : sortedSupportTrianglesZ;
+            var startIndex = scanByX ? startX : startZ;
+            var endIndex = scanByX ? endX : endZ;
+
+            for (var j = startIndex; j < endIndex; j++) {
+                var support = source[j];
+                broadphaseChecks++;
+
+                // The selected index already guarantees overlap on one axis.
+                // Check the other axis before any height or polygon calculation.
+                if (scanByX) {
+                    // The prefix-max range may include earlier triangles whose
+                    // own maxX is too small; verify X and then verify Z.
+                    if (support.maxX < moving.minX - EPSILON ||
+                        support.minX > moving.maxX + EPSILON ||
+                        support.minZ > moving.maxZ + EPSILON ||
+                        support.maxZ < moving.minZ - EPSILON) {
+                        continue;
+                    }
+                } else {
+                    // Same conservative per-triangle check for the Z index.
+                    if (support.maxZ < moving.minZ - EPSILON ||
+                        support.minZ > moving.maxZ + EPSILON ||
+                        support.minX > moving.maxX + EPSILON ||
+                        support.maxX < moving.minX - EPSILON) {
+                        continue;
+                    }
+                }
+
+                // A triangle wholly above the moving triangle cannot support
+                // a downward drop. This allows shelves below a cup inside a cabinet.
+                if (support.minY > moving.maxY + EPSILON) {
+                    continue;
+                }
+
+                // Do not examine supports that cannot beat the best known gap.
+                if (moving.minY - support.maxY >= pruningGap - EPSILON) {
+                    continue;
+                }
+
+                pairTests++;
+                if (pairTests > pairLimit) {
+                    return {
+                        gap: null,
+                        aborted: true,
+                        pairTests: pairTests,
+                        broadphaseChecks: broadphaseChecks
+                    };
+                }
+
+                var gap = getTrianglePairGap(moving, support);
+
+                // Ignore negative gaps from surfaces currently intersecting
+                // the moving object; only surfaces underneath can support it.
+                if (gap !== null && gap >= -EPSILON) {
+                    var usableGap = gap < 0 ? 0 : gap;
+
+                    if (usableGap < bestGap) {
+                        bestGap = usableGap;
+                        if (usableGap < pruningGap) {
+                            pruningGap = usableGap;
+                        }
+                    }
+
+                    // Zero is the absolute minimum usable gap. No other
+                    // support triangle can provide a closer surface.
+                    if (bestGap <= EPSILON) {
+                        return {
+                            gap: 0,
+                            aborted: false,
+                            pairTests: pairTests,
+                            broadphaseChecks: broadphaseChecks
+                        };
+                    }
+                }
+            }
+        }
+
+        if (bestGap === Number.POSITIVE_INFINITY) {
+            bestGap = null;
+        }
+
+        return {
+            gap: bestGap,
+            aborted: false,
+            pairTests: pairTests,
+            broadphaseChecks: broadphaseChecks
+        };
+    }
+
+    // ------------------------------------------------------------
+    // MULTI-OBJECT LOCAL SUPPORT SEARCH
+    // ------------------------------------------------------------
+
+    // Selected objects are planned from lowest to highest. Each processed
+    // selected object becomes a possible support for objects processed later.
+    // Non-selected scene bounding boxes are read once; their meshes are loaded
+    // lazily and cached, so a shared support is not decoded repeatedly.
+
+    print("[Drop selected objects 4.0] START");
+    var selectedNodes = Scene.getSelectedNodeList();
+
+    if (!selectedNodes || selectedNodes.length === 0) {
+        showWarning("Select one or more objects first.");
+        return;
+    }
+
+    var selectedItems = [];
+    var i;
+
+    function isSelectedNode(node) {
+        for (var k = 0; k < selectedNodes.length; k++) {
+            if (selectedNodes[k] === node) return true;
+        }
+        return false;
+    }
+
+    // Read selected meshes and original transforms before planning.
+    // No positions are changed until every selected item has a valid plan.
+    for (i = 0; i < selectedNodes.length; i++) {
+        var selectedNode = selectedNodes[i];
+        if (!selectedNode) continue;
+
+        var selectedBox = getWorldBox(selectedNode);
+        if (!selectedBox) {
+            showWarning(
+                "Could not read the bounding box for selected object:\n" +
+                selectedNode.getName() +
+                "\n\nNo objects were moved."
+            );
+            return;
+        }
+
+        print("[Drop selected objects 4.0] Reading selected mesh: " + selectedNode.getName());
+        var selectedSourceInfo = getMeshSourceInfo(selectedNode);
+        var selectedMeshStart = diagNow();
+        var selectedMesh = getWorldTriangles(selectedNode, selectedSourceInfo);
+        DIAG.selectedMeshMs += diagNow() - selectedMeshStart;
+        if (selectedMesh.triangles) {
+            print("[Drop selected objects 4.0] Selected mesh read: " + selectedNode.getName() +
+                  "; triangles=" + selectedMesh.triangles.length +
+                  "; time=" + (diagNow() - selectedMeshStart) + " ms");
+        }
+        if (!selectedMesh.triangles) {
+            showWarning(
+                "Cannot read mesh for selected object:\n" +
+                selectedNode.getName() + "\n\n" +
+                selectedMesh.error +
+                "\n\nNo objects were moved."
+            );
+            return;
+        }
+
+        var selectedIndexStart = diagNow();
+        var selectedSortedTriangles = sortTrianglesByMinX(selectedMesh.triangles);
+        prepareSupportIndex(selectedSortedTriangles);
+        var selectedSortedTrianglesByMinZ = sortTrianglesByMinZ(selectedMesh.triangles);
+        prepareSupportIndexZ(selectedSortedTrianglesByMinZ);
+        var selectedSortedTrianglesByMinY = sortTrianglesByMinY(selectedMesh.triangles);
+        DIAG.triangleIndexMs += diagNow() - selectedIndexStart;
+
+        selectedItems.push({
+            node: selectedNode,
+            box: selectedBox,
+            triangles: selectedMesh.triangles,
+            sortedTriangles: selectedSortedTriangles,
+            sortedTrianglesByMinZ: selectedSortedTrianglesByMinZ,
+            sortedTrianglesByMinY: selectedSortedTrianglesByMinY,
+            supportTriangles: null,
+            supportTrianglesByMinZ: null,
+            originalPosition: selectedNode.getWSPos(),
+            deltaY: 0,
+            supportName: "No support found (left unchanged)",
+            distance: 0,
+            pairTests: 0,
+            skipped: selectedMesh.skipped
+        });
+    }
+
+    if (selectedItems.length === 0) {
+        showWarning("No usable selected scene nodes were found.");
+        return;
+    }
+
+    // Bottom-to-top order ensures a lower selected plate is planned before
+    // the plate that should land on it.
+    selectedItems.sort(function (a, b) {
+        if (a.box.minY !== b.box.minY) return a.box.minY - b.box.minY;
+        return a.box.maxY - b.box.maxY;
+    });
+
+    // Scan the scene ONCE. Scene.getNodeList() is a flat list of all nodes,
+    // including descendants of groups. A DzGroupNode's world bounding box is
+    // calculated from its immediate children, so querying every nested group
+    // repeatedly can make a large hierarchy very slow.
+    // Therefore, first keep only nodes that actually own mesh geometry or are
+    // valid Instances. Mesh children of groups remain in the scene node list
+    // and are handled as independent support candidates.
+    // Bounding boxes are read only for these geometry-bearing nodes.
+    print("[Drop selected objects 4.0] Getting scene node list...");
+    var nodeListStart = diagNow();
+    var sceneNodes = Scene.getNodeList();
+    DIAG.nodeListMs += diagNow() - nodeListStart;
+    print("[Drop selected objects 4.0] Scene node list ready: " + sceneNodes.length +
+          " nodes in " + DIAG.nodeListMs + " ms; scanning geometry nodes...");
+    var sceneScanStart = diagNow();
+    var sceneSupportItems = [];
+    var nodesVisited = 0;
+    var nonGeometryNodesSkipped = 0;
+    var invalidBoxes = 0;
+
+    for (i = 0; i < sceneNodes.length; i++) {
+        var sceneNode = sceneNodes[i];
+        nodesVisited++;
+
+        if (!sceneNode || isSelectedNode(sceneNode) ||
+            typeof sceneNode.getWSBoundingBox !== "function") {
+            continue;
+        }
+
+        // Hidden nodes cannot be visible support surfaces. Check this before
+        // source lookup and bounding-box evaluation. If this DAZ node type
+        // does not expose isVisible(), or the call fails, keep the node so
+        // the optimization fails open rather than dropping a valid support.
+        var nodeIsVisible = true;
+        if (typeof sceneNode.isVisible === "function") {
+            try {
+                if (!sceneNode.isVisible()) nodeIsVisible = false;
+            } catch (visibilityError) {
+                // Fail open: an unavailable visibility query must not hide a support.
+            }
+        }
+        // A child mesh can be individually visible while hidden by a parent group.
+        if (nodeIsVisible && typeof sceneNode.invisibleByGroup === "function") {
+            try {
+                if (sceneNode.invisibleByGroup()) nodeIsVisible = false;
+            } catch (groupVisibilityError) {
+                // Fail open for this check as well.
+            }
+        }
+        if (!nodeIsVisible) {
+            DIAG.hiddenNodesSkipped++;
+            continue;
+        }
+
+        // This is intentionally before getWorldBox(): group/null/bone nodes
+        // without geometry are not useful supports and may have expensive
+        // aggregate bounding boxes in deeply nested scene hierarchies.
+        var sceneSourceInfo = getMeshSourceInfo(sceneNode);
+        if (!sceneSourceInfo) {
+            nonGeometryNodesSkipped++;
+            continue;
+        }
+
+        var sceneBox = getWorldBox(sceneNode);
+        if (!sceneBox) {
+            invalidBoxes++;
+            continue;
+        }
+
+        sceneSupportItems.push({
+            node: sceneNode,
+            box: sceneBox,
+            sourceInfo: sceneSourceInfo,
+            // A support can be reused by several selected objects. Keep a
+            // separate, footprint-filtered triangle cache for each one.
+            geometryByMovingItem: []
+        });
+    }
+    DIAG.sceneScanMs += diagNow() - sceneScanStart;
+    DIAG.nodesVisited += nodesVisited;
+    DIAG.geometryNodes += sceneSupportItems.length;
+    print("[Drop selected objects 4.0] Scene scan complete: visited=" + nodesVisited +
+          "; hidden skipped=" + DIAG.hiddenNodesSkipped +
+          "; geometry nodes=" + sceneSupportItems.length +
+          "; time=" + DIAG.sceneScanMs + " ms");
+
+    var processedItems = [];
+    var totalPairTests = 0;
+    var geometryCandidatesTested = 0;
+    var skippedCandidates = 0;
+    var supportTrianglesLoaded = 0;
+    var totalLocalCandidates = 0;
+    var regularBelowCandidates = 0;
+    var enclosingCandidatesAllowed = 0;
+    var enclosingCandidatesRejected = 0;
+    var placedCount = 0;
+    var unchangedCount = 0;
+    var safetyAborted = false;
+    var safetyMessage = "";
+
+    // ------------------------------------------------------------
+    // PLAN EACH SELECTED OBJECT, LOWEST TO HIGHEST
+    // ------------------------------------------------------------
+
+    for (var s = 0; s < selectedItems.length; s++) {
+        var movingItem = selectedItems[s];
+        var movingBox = movingItem.box;
+
+        // Assemble this object's local support list from:
+        // 1) non-selected scene nodes, and
+        // 2) selected objects already planned below this one.
+        var supportBuildStart = diagNow();
+        var supportEntries = [];
+
+        for (i = 0; i < sceneSupportItems.length; i++) {
+            var sceneSupport = sceneSupportItems[i];
+            if (!boxesOverlapXZ(movingBox, sceneSupport.box)) continue;
+            if (sceneSupport.box.minY >= movingBox.minY - EPSILON) continue;
+
+            // Keep partially overlapping support boxes as candidates.
+            // A table/counter may have a loose bounding box whose top extends
+            // above the cup base (for example because of a backsplash, tall
+            // legs, or combined furniture geometry). Rejecting such a box
+            // here hides its valid tabletop. The triangle-level test below
+            // ignores triangles above the moving object and finds the nearest
+            // real surface underneath it.
+            var isEnclosingBox = boxContains3D(sceneSupport.box, movingBox);
+
+            if (isEnclosingBox) {
+                // Reject only implausibly wide boxes that fully contain the
+                // moving object, such as room/scene roots. Do not reject
+                // partially overlapping tables or countertops by box size.
+                if (!isReasonableEnclosingBox(sceneSupport.box, movingBox)) {
+                    enclosingCandidatesRejected++;
+                    continue;
+                }
+                enclosingCandidatesAllowed++;
+            } else {
+                // This includes ordinary supports and loose/partial bounds.
+                // Real contact is always confirmed from mesh triangles.
+                regularBelowCandidates++;
+            }
+
+            supportEntries.push({
+                kind: "scene",
+                item: sceneSupport,
+                box: sceneSupport.box,
+                node: sceneSupport.node,
+                isEnclosing: isEnclosingBox
+            });
+        }
+
+        for (i = 0; i < processedItems.length; i++) {
+            var processed = processedItems[i];
+            var processedBox = {
+                minX: processed.box.minX,
+                maxX: processed.box.maxX,
+                minY: processed.box.minY + processed.deltaY,
+                maxY: processed.box.maxY + processed.deltaY,
+                minZ: processed.box.minZ,
+                maxZ: processed.box.maxZ
+            };
+
+            if (!boxesOverlapXZ(movingBox, processedBox)) continue;
+            // As with scene supports, allow overlapping vertical bounds.
+            // Only already-processed selected objects with some extent below
+            // this object's base can support it.
+            if (processedBox.minY >= movingBox.minY - EPSILON) continue;
+            if (!processed.supportTriangles || !processed.supportTrianglesByMinZ) continue;
+
+            supportEntries.push({
+                kind: "selected",
+                item: processed,
+                box: processedBox,
+                node: processed.node
+            });
+        }
+
+        totalLocalCandidates += supportEntries.length;
+        DIAG.supportBuildMs += diagNow() - supportBuildStart;
+        print("[Drop selected objects 4.0] " + movingItem.node.getName() +
+              ": bounding-box candidates=" + supportEntries.length +
+              "; list build=" + (diagNow() - supportBuildStart) + " ms");
+
+        // Candidate boxes are ordered from highest potential contact to lowest.
+        // Sorting is timed separately from geometry decoding and triangle tests.
+        var candidateSortStart = diagNow();
+        supportEntries.sort(function (a, b) {
+            var aRelevantTop = minValue(a.box.maxY, movingBox.minY);
+            var bRelevantTop = minValue(b.box.maxY, movingBox.minY);
+            var heightDifference = bRelevantTop - aRelevantTop;
+
+            if (Math.abs(heightDifference) > EPSILON) {
+                return heightDifference;
+            }
+
+            // Several enclosing objects can all have a relevant top equal to
+            // the moving object's base. Prefer the tighter X/Z footprint first.
+            if (a.isEnclosing && b.isEnclosing) {
+                return getEnclosingFootprintRatio(a.box, movingBox) -
+                       getEnclosingFootprintRatio(b.box, movingBox);
+            }
+
+            // For equal-height ties, check ordinary, tighter supports first.
+            if (a.isEnclosing !== b.isEnclosing) {
+                return a.isEnclosing ? -1 : 1;
+            }
+
+            return 0;
+        });
+        DIAG.candidateSortMs += diagNow() - candidateSortStart;
+
+        var bestNode = null;
+        var bestGap = Number.POSITIVE_INFINITY;
+        var bestPairTests = 0;
+
+        // Candidate boxes are sorted from the highest possible contact down.
+        // Stop at the FIRST candidate whose actual triangles provide a valid
+        // support. This avoids decoding every lower mesh in a large scene.
+        var candidateDebug = [];
+        var candidateLoopStart = diagNow();
+
+        for (i = 0; i < supportEntries.length; i++) {
+            var supportEntry = supportEntries[i];
+            var candidate = supportEntry.node;
+            var candidateBox = supportEntry.box;
+            var sortedSupportTriangles = null;
+            var sortedSupportTrianglesByMinZ = null;
+
+            // Safe height pruning: a candidate can be skipped only when its
+            // bounding-box top proves that it cannot beat the closest real
+            // surface already found. Loose boxes extending above the moving
+            // object have a zero lower-bound gap and must still be checked.
+            if (bestNode) {
+                var highestRelevantY = minValue(candidateBox.maxY, movingBox.minY);
+                var minimumPossibleGap = movingBox.minY - highestRelevantY;
+                if (minimumPossibleGap >= bestGap - EPSILON) {
+                    break;
+                }
+            }
+
+            if (supportEntry.kind === "selected") {
+                sortedSupportTriangles = supportEntry.item.supportTriangles;
+                sortedSupportTrianglesByMinZ = supportEntry.item.supportTrianglesByMinZ;
+            } else {
+                var cachedCandidate = supportEntry.item;
+                var geometryCacheEntry = null;
+
+                for (var gc = 0; gc < cachedCandidate.geometryByMovingItem.length; gc++) {
+                    if (cachedCandidate.geometryByMovingItem[gc].movingItem === movingItem) {
+                        geometryCacheEntry = cachedCandidate.geometryByMovingItem[gc];
+                        break;
+                    }
+                }
+
+                if (!geometryCacheEntry) {
+                    geometryCacheEntry = {
+                        movingItem: movingItem,
+                        sortedTriangles: null,
+                        sortedTrianglesByMinZ: null,
+                        geometryError: null
+                    };
+
+                    // Source lookup was done during the scene scan. Reuse it
+                    // here instead of probing the node again.
+                    var candidateSourceInfo = cachedCandidate.sourceInfo;
+                    if (candidateSourceInfo) {
+                        geometryCandidatesTested++;
+                        // Build only the local support triangles needed for this
+                        // moving object, not a full triangle array for the whole
+                        // fridge/cabinet mesh. The source mesh is still read once.
+                        var supportGeometryStart = diagNow();
+                        print("[Drop selected objects 4.0] Loading support mesh: " + candidate.getName());
+                        var candidateMesh = getWorldTriangles(
+                            candidate, candidateSourceInfo, movingBox
+                        );
+
+                        // Do NOT reload the complete mesh when the local
+                        // footprint/downward-path filter finds no triangles.
+                        // A triangle whose X/Z bounds miss the moving footprint,
+                        // or which lies wholly above the moving object's current
+                        // bottom, cannot support this downward drop. Reloading
+                        // the whole character/environment mesh was the source
+                        // of extremely expensive false-candidate scans.
+                        if (!candidateMesh.triangles && candidateMesh.error &&
+                            candidateMesh.error.indexOf("No usable triangles overlap") === 0) {
+                            print("[Drop selected objects 4.0] Skipped full-mesh fallback: " +
+                                  candidate.getName() + " (no local support triangles)");
+                        }
+                        DIAG.supportGeometryMs += diagNow() - supportGeometryStart;
+                        print("[Drop selected objects 4.0] Support mesh read: " + candidate.getName() +
+                              "; triangles=" + (candidateMesh.triangles ? candidateMesh.triangles.length : 0) +
+                              "; time=" + (diagNow() - supportGeometryStart) + " ms" +
+                              (candidateMesh.error ? "; error=" + candidateMesh.error : ""));
+
+                        if (candidateMesh.triangles) {
+                            var supportIndexStart = diagNow();
+                            var downwardSupportTriangles = filterSupportTrianglesForDownwardPath(
+                                candidateMesh.triangles, movingBox.maxY
+                            );
+                            if (downwardSupportTriangles.length > 0) {
+                                geometryCacheEntry.sortedTriangles = sortTrianglesByMinX(
+                                    downwardSupportTriangles
+                                );
+                                prepareSupportIndex(geometryCacheEntry.sortedTriangles);
+                                geometryCacheEntry.sortedTrianglesByMinZ = sortTrianglesByMinZ(
+                                    downwardSupportTriangles
+                                );
+                                prepareSupportIndexZ(geometryCacheEntry.sortedTrianglesByMinZ);
+                                supportTrianglesLoaded += downwardSupportTriangles.length;
+                            } else {
+                                geometryCacheEntry.geometryError =
+                                    "No support triangles are at or below the moving object's current top.";
+                            }
+                            DIAG.triangleIndexMs += diagNow() - supportIndexStart;
+                        } else {
+                            geometryCacheEntry.geometryError = candidateMesh.error;
+                        }
+                    } else {
+                        geometryCacheEntry.geometryError =
+                            "Node has no direct geometry or valid Instance target.";
+                    }
+
+                    cachedCandidate.geometryByMovingItem.push(geometryCacheEntry);
+                    if (!geometryCacheEntry.sortedTriangles) skippedCandidates++;
+                }
+
+                sortedSupportTriangles = geometryCacheEntry.sortedTriangles;
+                sortedSupportTrianglesByMinZ = geometryCacheEntry.sortedTrianglesByMinZ;
+            }
+
+            if (!sortedSupportTriangles || !sortedSupportTrianglesByMinZ) {
+                if (candidateDebug.length < 40) {
+                    candidateDebug.push(candidate.getName() + ": no usable mesh/Instance geometry");
+                }
+                continue;
+            }
+
+            var remainingPairTests = MAX_PAIR_TESTS - totalPairTests;
+            if (remainingPairTests <= 0) {
+                safetyAborted = true;
+                safetyMessage =
+                    "The global triangle-pair budget (" + MAX_PAIR_TESTS +
+                    ") was reached.\n\n" +
+                    "Objects planned: " + s + " / " + selectedItems.length + "\n" +
+                    "Scene nodes scanned: " + nodesVisited + "\n" +
+                    "Geometry candidates tested: " + geometryCandidatesTested + "\n" +
+                    "No objects were moved.";
+                break;
+            }
+
+            var pairCalculationStart = diagNow();
+            print("[Drop selected objects 4.0] Checking triangle pairs: " + candidate.getName() +
+                  "; moving triangles=" + movingItem.sortedTrianglesByMinY.length +
+                  "; support triangles=" + sortedSupportTriangles.length);
+            var gapResult = getObjectGap(
+                movingItem.sortedTrianglesByMinY,
+                sortedSupportTriangles,
+                sortedSupportTrianglesByMinZ,
+                movingBox.maxY,
+                bestGap,
+                remainingPairTests
+            );
+            DIAG.pairCalculationMs += diagNow() - pairCalculationStart;
+            DIAG.pairTests += gapResult.pairTests;
+            DIAG.broadphaseChecks += gapResult.broadphaseChecks;
+            print("[Drop selected objects 4.0] Triangle check finished: " + candidate.getName() +
+                  "; pair tests=" + gapResult.pairTests +
+                  "; broadphase checks=" + gapResult.broadphaseChecks +
+                  "; time=" + (diagNow() - pairCalculationStart) + " ms" +
+                  "; gap=" + (gapResult.gap === null ? "none" : gapResult.gap));
+
+            totalPairTests += gapResult.pairTests;
+            movingItem.pairTests += gapResult.pairTests;
+
+            if (gapResult.aborted) {
+                safetyAborted = true;
+                safetyMessage =
+                    "The global triangle-pair safety limit was reached while placing:\n" +
+                    movingItem.node.getName() + "\n\n" +
+                    "Triangle-pair tests: " + totalPairTests + " / " + MAX_PAIR_TESTS + "\n" +
+                    "Bounding-box candidates for this object: " + supportEntries.length + "\n" +
+                    "Geometry candidates tested: " + geometryCandidatesTested + "\n\n" +
+                    "No objects were moved.";
+                break;
+            }
+
+            if (gapResult.gap === null || gapResult.gap < -EPSILON) {
+                // This candidate has no usable real surface below the item.
+                if (candidateDebug.length < 40) {
+                    candidateDebug.push(candidate.getName() + ": no usable surface below item");
+                }
+                continue;
+            }
+
+            // Compare real triangle gaps instead of stopping at the first
+            // candidate. Loose bounding boxes can have a high maxY even when
+            // their actual support surface is lower than the table.
+            var usableGap = gapResult.gap < 0 ? 0 : gapResult.gap;
+            if (usableGap < bestGap) {
+                bestGap = usableGap;
+                bestNode = candidate;
+                bestPairTests = gapResult.pairTests;
+            }
+            if (candidateDebug.length < 40) {
+                candidateDebug.push(candidate.getName() + ": gap=" + usableGap.toFixed(5));
+            }
+        }
+        DIAG.candidateLoopMs += diagNow() - candidateLoopStart;
+
+        if (safetyAborted) break;
+
+        // Diagnostics go to the DAZ log. No success popup is shown.
+        if (!bestNode) {
+            print("[Drop selected objects 4.0] No support found for: " +
+                  movingItem.node.getName() +
+                  "; scene nodes visited=" + nodesVisited +
+                  "; non-geometry group/bone nodes skipped=" + nonGeometryNodesSkipped +
+                  "; geometry-bearing scene nodes=" + sceneSupportItems.length +
+                  "; bbox candidates=" + supportEntries.length +
+                  "; geometry candidates tested=" + geometryCandidatesTested);
+            for (var debugIndex = 0; debugIndex < candidateDebug.length; debugIndex++) {
+                print("[Drop selected objects 4.0]   " + candidateDebug[debugIndex]);
+            }
+        }
+
+        // Finalize this object's planned vertical displacement.
+        if (bestNode && bestGap > CONTACT_OFFSET + EPSILON) {
+            movingItem.deltaY = -(bestGap - CONTACT_OFFSET);
+            movingItem.supportName = bestNode.getName();
+            movingItem.distance = -movingItem.deltaY;
+            placedCount++;
+        } else {
+            movingItem.deltaY = 0;
+            if (bestNode) {
+                movingItem.supportName = bestNode.getName() +
+                    " (already touching / within offset)";
+            } else {
+                movingItem.supportName = "No support found (left unchanged)";
+            }
+            unchangedCount++;
+        }
+
+        // Cache this selected object at its planned height as a possible
+        // support for the next selected objects in the bottom-to-top order.
+        if (Math.abs(movingItem.deltaY) <= EPSILON) {
+            movingItem.supportTriangles = movingItem.sortedTriangles;
+            movingItem.supportTrianglesByMinZ = movingItem.sortedTrianglesByMinZ;
+        } else {
+            // Shift each triangle only once. Build the Z-sorted view from the
+            // shifted array so the two indexes share the same triangle objects.
+            movingItem.supportTriangles = shiftTrianglesYSorted(
+                movingItem.sortedTriangles,
+                movingItem.deltaY
+            );
+            movingItem.supportTrianglesByMinZ = sortTrianglesByMinZ(
+                movingItem.supportTriangles
+            );
+            prepareSupportIndexZ(movingItem.supportTrianglesByMinZ);
+        }
+
+        processedItems.push(movingItem);
+    }
+
+    if (safetyAborted) {
+        printDiagnostics("ABORTED BY SAFETY LIMIT");
+        showWarning(safetyMessage);
+        return;
+    }
+
+    // ------------------------------------------------------------
+    // APPLY ALL PLANNED MOVES IN ONE UNDO GROUP
+    // ------------------------------------------------------------
+
+    var movedItems = [];
+
+    var hasMoves = false;
+    for (i = 0; i < selectedItems.length; i++) {
+        if (Math.abs(selectedItems[i].deltaY) > EPSILON) {
+            hasMoves = true;
+            break;
+        }
+    }
+
+    if (hasMoves) {
+        beginUndo();
+
+        try {
+            for (i = 0; i < selectedItems.length; i++) {
+                var applyItem = selectedItems[i];
+                if (Math.abs(applyItem.deltaY) <= EPSILON) continue;
+
+                var oldPos = applyItem.originalPosition;
+                applyItem.node.setWSPos(
+                    new DzVec3(
+                        oldPos.x,
+                        oldPos.y + applyItem.deltaY,
+                        oldPos.z
+                    )
+                );
+                movedItems.push(applyItem);
+            }
+
+            acceptUndo("Drop selected objects 4.0 - Multiple Objects");
+
+        } catch (applyError) {
+            // Best-effort rollback of every object already moved.
+            for (i = movedItems.length - 1; i >= 0; i--) {
+                try {
+                    movedItems[i].node.setWSPos(movedItems[i].originalPosition);
+                } catch (rollbackError) {
+                    // Preserve the original apply error for the report.
+                }
+            }
+
+            acceptUndo("Drop selected objects 4.0 - Rollback");
+            showWarning(
+                "An error occurred while applying the placement.\n\n" +
+                applyError +
+                "\n\nA rollback was attempted."
+            );
+            return;
+        }
+    }
+
+    // Successful runs only write diagnostics to the DAZ log.
+    // Error and safety-warning dialogs remain enabled above.
+    printDiagnostics("COMPLETED");
+
+})();
