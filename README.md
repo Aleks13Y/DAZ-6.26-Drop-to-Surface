@@ -53,9 +53,6 @@
 - DAZ Studio 6.x
 - Поддержка выполнения скриптов DAZ Script (.dsa).
 
-## Разработка
-
-Основные направления развития проекта: повышение скорости поиска поверхностей, поддержка нескольких объектов и Instances, обнаружение опор внутри мебели и точное вертикальное опускание предметов.
 
 # EN DAZ-6.26-Drop-to-Surface
 DAZ Studio object dropping script
@@ -111,7 +108,3 @@ Nearly vertical and degenerate projected triangles may be excluded from surface 
 
 - DAZ Studio 6.x
 - Support for DAZ Script (.dsa)
-
-## Development
-
-The project focuses on fast geometry-based surface detection, multi-object placement, Instance compatibility, support detection inside enclosed furniture, and accurate vertical object dropping.
